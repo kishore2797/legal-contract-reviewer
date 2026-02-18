@@ -1,0 +1,23 @@
+CONFIDENTIALITY AGREEMENT (NDA)
+
+This Agreement is entered into as of the Effective Date between:
+Party A (Disclosing Party) and Party B (Receiving Party).
+
+1. DEFINITIONS
+Confidential Information means all information disclosed by the Disclosing Party, including any and all business plans, financial data, customer lists, and technical specifications. The Receiving Party agrees to keep all information confidential forever.
+
+2. OBLIGATIONS
+The Receiving Party shall not disclose any Confidential Information to third parties without prior written consent. The Receiving Party may disclose if required by law but shall not be obligated to give advance notice.
+
+3. LIABILITY
+The Disclosing Party shall have unlimited liability for any breach of this Agreement. The Receiving Party shall have no liability cap. Consequential damages, indirect damages, and lost profits shall be fully recoverable.
+
+4. INDEMNIFICATION
+The Receiving Party shall indemnify the Disclosing Party for all claims, damages, and expenses arising from any breach. The indemnification obligation is one-sided and does not apply to the Disclosing Party.
+
+5. TERM & SURVIVAL
+This Agreement is perpetual and may not be terminated for convenience. All obligations shall survive indefinitely. Survival period: 10 years for all Confidential Information.
+
+6. MISCELLANEOUS
+Assignment: Either party may assign this Agreement without the prior written consent of the other party.
+Governing Law: California.
