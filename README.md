@@ -38,7 +38,7 @@ flowchart LR
 Copy the example environment file (optional defaults work out of the box locally):
 
 ```bash
-cp .env.example .env
+cp env.example .env
 ```
 
 ### 2. Backend
