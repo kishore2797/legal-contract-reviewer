@@ -2,6 +2,7 @@
 Legal Contract Reviewer Bot — Agent + Advanced RAG
 For small law firms / startups reviewing NDAs, vendor contracts against company templates + case law.
 """
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -12,11 +13,18 @@ import uuid
 import time
 import re
 import math
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import datetime
 from dotenv import load_dotenv
 
 load_dotenv()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    initialize_knowledge_base()
+    yield
+
 
 app = FastAPI(
     title="Legal Contract Reviewer Bot API",
@@ -24,12 +32,14 @@ app = FastAPI(
     version="1.0.0",
     docs_url="/docs",
     redoc_url="/redoc",
+    lifespan=lifespan,
 )
 
+_cors_origins = [origin.strip() for origin in os.environ.get("CORS_ORIGINS", "*").split(",") if origin.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_origins != ["*"],
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD"],
     allow_headers=["*"],
 )
@@ -188,6 +198,7 @@ knowledge_chunks: List[Dict[str, Any]] = []
 
 
 def initialize_knowledge_base():
+    knowledge_chunks.clear()
     for doc in TEMPLATE_KNOWLEDGE:
         for i, section in enumerate(doc["sections"]):
             knowledge_chunks.append({
@@ -232,6 +243,8 @@ def cosine_sim(v1: Counter, v2: Counter) -> float:
 
 
 def retrieve_chunks(query: str, top_k: int = 5, category: Optional[str] = None) -> List[Dict]:
+    if not knowledge_chunks:
+        initialize_knowledge_base()
     qv = text_to_vector(query)
     filtered = knowledge_chunks
     if category:
@@ -242,6 +255,8 @@ def retrieve_chunks(query: str, top_k: int = 5, category: Optional[str] = None) 
 
 
 def retrieve_case_law(issue: str, top_k: int = 3) -> List[Dict]:
+    if not knowledge_chunks:
+        initialize_knowledge_base()
     cases = [c for c in knowledge_chunks if c.get("type") == "case"]
     qv = text_to_vector(issue)
     scored = [(cosine_sim(qv, text_to_vector(c["text"])), c) for c in cases]
@@ -249,7 +264,7 @@ def retrieve_case_law(issue: str, top_k: int = 3) -> List[Dict]:
     return [{**c, "relevance_score": round(s, 4)} for s, c in scored[:top_k] if s > 0.03]
 
 
-# ─── Contract Parsing (simplified for demo) ─────────────────────
+# ─── Contract Parsing ───────────────────────────────────────────
 def extract_text_from_file(content: bytes, filename: str) -> str:
     ext = filename.lower().split(".")[-1] if "." in filename else ""
     if ext == "txt":
@@ -261,51 +276,100 @@ def extract_text_from_file(content: bytes, filename: str) -> str:
             reader = PdfReader(io.BytesIO(content))
             return "\n".join(page.extract_text() or "" for page in reader.pages)
         except Exception:
-            return "Sample contract text for demo. CONFIDENTIALITY: The parties agree to keep all information confidential. LIABILITY: Party A shall have unlimited liability. INDEMNIFICATION: Vendor shall indemnify for all claims. TERM: This agreement is perpetual."
-    # Fallback for docx, etc.
-    return "Sample contract text for demo. CONFIDENTIALITY: The parties agree to keep all information confidential. LIABILITY: Party A shall have unlimited liability. INDEMNIFICATION: Vendor shall indemnify for all claims. TERM: This agreement is perpetual."
+            return ""
+    return ""
+
+
+_CLAUSE_HEADER_RE = re.compile(
+    r"(?m)^\s*(?:(?:Section|Article|Clause)\s+)?(\d+(?:\.\d+)*)[.:\)]\s+([^\n]+)"
+)
 
 
 def parse_contract_to_clauses(text: str) -> List[Dict]:
-    clauses = []
-    # Simple pattern: Section headers and content
-    sections = re.split(r'\n\s*(?:Section|Article|Clause)\s+(\d+(?:\.\d+)*)[.:\s]', text, flags=re.IGNORECASE)
-    current_section = None
-    for i, part in enumerate(sections):
-        if i == 0 and part.strip():
-            clauses.append({"id": "intro", "title": "Intro/Preamble", "content": part.strip()[:500]})
-        elif re.match(r'^\d', part.strip()):
-            current_section = part.strip()[:50]
-        elif current_section or part.strip():
-            content = part.strip()
-            if content and len(content) > 20:
+    clauses: List[Dict] = []
+    matches = list(_CLAUSE_HEADER_RE.finditer(text))
+
+    if matches:
+        preamble = text[: matches[0].start()].strip()
+        if preamble:
+            clauses.append({
+                "id": "intro",
+                "title": "Intro/Preamble",
+                "content": preamble[:500],
+                "start": 0,
+                "end": matches[0].start(),
+            })
+
+        for idx, match in enumerate(matches):
+            sec_num = match.group(1).strip()
+            heading = match.group(2).strip()
+            body_start = match.end()
+            body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+            body = text[body_start:body_end].strip()
+            content = body if body else heading
+            if len(content) > 10:
                 clauses.append({
-                    "id": f"clause-{len(clauses)+1}",
-                    "title": current_section or "Clause",
+                    "id": f"clause-{sec_num}",
+                    "title": f"{sec_num}. {heading}"[:80],
                     "content": content[:800],
+                    "start": match.start(),
+                    "end": body_end,
                 })
-            current_section = None
-    if not clauses:
-        # Fallback: split by paragraphs
-        paras = [p.strip() for p in text.split("\n\n") if len(p.strip()) > 50]
-        for i, p in enumerate(paras[:15]):
-            clauses.append({"id": f"clause-{i+1}", "title": f"Paragraph {i+1}", "content": p[:500]})
+        return clauses
+
+    # Fallback: split by paragraphs preserving character offsets
+    cursor = 0
+    for para in text.split("\n\n"):
+        pos = text.find(para, cursor)
+        stripped = para.strip()
+        if len(stripped) > 20:
+            clauses.append({
+                "id": f"clause-{len(clauses) + 1}",
+                "title": f"Paragraph {len(clauses) + 1}",
+                "content": stripped[:500],
+                "start": pos,
+                "end": pos + len(para),
+            })
+        cursor = max(cursor, pos + len(para))
     return clauses
 
 
 # ─── Agent: Risk Analysis Engine ───────────────────────────────
 RISK_PATTERNS = [
-    {"pattern": r"unlimited liability|uncapped liability|no (?:cap|limit) (?:on )?liability", "severity": "high", "issue": "Unlimited liability"},
+    {"pattern": r"unlimited liability|uncapped liability|no (?:cap|limit) (?:on )?liability|no liability cap", "severity": "high", "issue": "Unlimited liability"},
     {"pattern": r"consequential damages|indirect damages|lost profits", "severity": "medium", "issue": "Consequential damages exposure"},
-    {"pattern": r"perpetual|indefinite|no (?:end|expiration)", "severity": "medium", "issue": "Perpetual term"},
-    {"pattern": r"survival.*\d{1,2}\s*(?:year|yr)", "severity": "low", "issue": "Extended survival"},
-    {"pattern": r"one-sided|unilateral|vendor shall (?:only|solely)", "severity": "high", "issue": "One-sided indemnification"},
-    {"pattern": r"all information|any information|everything", "severity": "medium", "issue": "Overbroad confidentiality"},
-    {"pattern": r"assign.*without (?:prior |written )?consent", "severity": "medium", "issue": "Assignment without consent"},
-    {"pattern": r"terminate.*(?:convenience|without cause).*90|120", "severity": "low", "issue": "Long notice for termination"},
+    {"pattern": r"\b(?:perpetual|indefinite(?:ly)?)\b|no (?:end|expiration)", "severity": "medium", "issue": "Perpetual term"},
+    {"pattern": r"survival.{0,40}\b(?:[6-9]|[1-9]\d)\s*(?:year|yr)s?\b", "severity": "low", "issue": "Extended survival"},
+    {"pattern": r"one-sided|unilateral|vendor shall (?:only|solely)|does not apply to (?:the )?(?:disclosing|other) party", "severity": "high", "issue": "One-sided indemnification"},
+    {"pattern": r"\b(?:all|any) information\b|everything disclosed", "severity": "medium", "issue": "Overbroad confidentiality"},
+    {"pattern": r"assign\b[^\n.]{0,60}without (?:the )?(?:prior )?(?:written )?consent", "severity": "medium", "issue": "Assignment without consent"},
+    {"pattern": r"terminate\b[^\n.]{0,60}(?:convenience|without cause)\b[^\n.]{0,40}\b(?:90|120)\b", "severity": "low", "issue": "Long notice for termination"},
     {"pattern": r"subprocessor|sub-processor", "severity": "low", "issue": "Subprocessor terms"},
     {"pattern": r"work for hire|work made for hire", "severity": "low", "issue": "IP ownership"},
 ]
+
+_NEGATION_RE = re.compile(r"\b(?:neither party|shall not|may not|must not|cannot|not\s+permitted\s+to)\b", re.IGNORECASE)
+
+
+def _is_negated_or_benign(issue: str, text_lower: str, start: int, end: int) -> bool:
+    sentence_start = max(text_lower.rfind(".", 0, start) + 1, text_lower.rfind("\n", 0, start) + 1, max(0, start - 80))
+    prefix = text_lower[sentence_start:start]
+    window = text_lower[sentence_start:min(len(text_lower), end + 60)]
+
+    if issue == "Assignment without consent" and _NEGATION_RE.search(prefix):
+        return True
+    if issue == "Perpetual term" and "license" in window and "agreement" not in window:
+        return True
+    if issue == "Consequential damages exposure" and ("neither party shall be liable" in window or "waiver" in window):
+        return True
+    return False
+
+
+def _find_clause_for_offset(clauses: List[Dict], offset: int) -> Dict:
+    for clause in clauses:
+        if "start" in clause and "end" in clause and clause["start"] <= offset < clause["end"]:
+            return clause
+    return clauses[0] if clauses else {"id": "?", "title": "?"}
 
 
 def analyze_contract_risks(text: str, clauses: List[Dict]) -> List[Dict]:
@@ -315,11 +379,12 @@ def analyze_contract_risks(text: str, clauses: List[Dict]) -> List[Dict]:
     for pattern_info in RISK_PATTERNS:
         matches = re.finditer(pattern_info["pattern"], text_lower, re.IGNORECASE)
         for m in matches:
+            if _is_negated_or_benign(pattern_info["issue"], text_lower, m.start(), m.end()):
+                continue
             start = max(0, m.start() - 50)
             end = min(len(text), m.end() + 100)
             excerpt = text[start:end]
-            # Find related clause
-            related_clause = next((c for c in clauses if c["content"].lower() in text_lower or text_lower in c["content"].lower()), clauses[0] if clauses else {"id": "?", "title": "?"})
+            related_clause = _find_clause_for_offset(clauses, m.start())
 
             template_chunks = retrieve_chunks(pattern_info["issue"], top_k=2, category="nda")
             if not template_chunks:
@@ -341,11 +406,11 @@ def analyze_contract_risks(text: str, clauses: List[Dict]) -> List[Dict]:
                 "citations": [{"case": c.get("section"), "citation": c.get("clause_id"), "holding": c["text"][:200]} for c in case_chunks],
             })
 
-    # Deduplicate by issue
+    # Deduplicate by (issue, clause_id) to avoid repeated alerts for the same clause
     seen = set()
     unique = []
     for f in findings:
-        key = (f["issue"], f["excerpt"][:50])
+        key = (f["issue"], f["clause_id"])
         if key not in seen:
             seen.add(key)
             unique.append(f)
@@ -435,11 +500,7 @@ class ChatResponse(BaseModel):
 
 
 # ─── Routes ──────────────────────────────────────────────────
-@app.on_event("startup")
-async def startup_event():
-    initialize_knowledge_base()
-    print("Legal Contract Reviewer Bot API starting...")
-    print(f"Loaded {len(knowledge_chunks)} knowledge chunks (templates + case law)")
+initialize_knowledge_base()
 
 
 @app.get("/")
@@ -511,12 +572,21 @@ async def upload_and_review(file: UploadFile = File(...)):
     content = await file.read()
     text = extract_text_from_file(content, file.filename)
 
-    if len(text.strip()) < 50:
-        text = "CONFIDENTIALITY AGREEMENT. This NDA governs the disclosure of confidential information. The Receiving Party agrees to keep all information confidential forever. LIABILITY: The Disclosing Party shall have unlimited liability for any breach. INDEMNIFICATION: The Receiving Party shall indemnify for all claims. TERM: This agreement is perpetual and may not be terminated for convenience. Survival: All obligations survive for 10 years."
+    if not text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded file contains no readable text.",
+        )
 
     start_time = time.time()
     result = tool_review_contract(text)
     processing_time = round(time.time() - start_time, 3)
+
+    prev_total = max(0, analytics["total_reviews"] - 1)
+    analytics["avg_review_time"] = round(
+        ((analytics["avg_review_time"] * prev_total) + processing_time) / analytics["total_reviews"],
+        4,
+    )
 
     contract_id = f"CTR-{uuid.uuid4().hex[:8].upper()}"
     uploaded_contracts.append({
